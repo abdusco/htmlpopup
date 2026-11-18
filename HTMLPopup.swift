@@ -515,7 +515,51 @@ class LocalFileSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 }
 
+@available(macOS 11.3, *)
+class DownloadHandler: NSObject, WKDownloadDelegate {
+    weak var window: NSWindow?
+    private var destinations: [ObjectIdentifier: URL] = [:]
+
+    init(window: NSWindow?) {
+        self.window = window
+        super.init()
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = suggestedFilename
+        panel.canCreateDirectories = true
+        let key = ObjectIdentifier(download)
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] result in
+            if result == .OK, let url = panel.url {
+                // WKDownload fails if the destination exists; the panel already confirmed overwrite.
+                try? FileManager.default.removeItem(at: url)
+                self?.destinations[key] = url
+                completionHandler(url)
+            } else {
+                completionHandler(nil)  // Cancels the download
+            }
+        }
+        if let window = window {
+            panel.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            finish(panel.runModal())
+        }
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        destinations.removeValue(forKey: ObjectIdentifier(download))
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        destinations.removeValue(forKey: ObjectIdentifier(download))
+        logError("Download failed: \(error.localizedDescription)")
+    }
+}
+
 class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    private var downloadHandler: AnyObject?
     var windowController: WindowController?
     var webView: WKWebView?
     var closeString: String?
@@ -798,6 +842,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 decidePolicyFor navigationAction: WKNavigationAction,
                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
 
+        // <a download>, blob: links etc.
+        if #available(macOS 11.3, *), navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
+
         if let url = navigationAction.request.url {
             let host = url.host?.lowercased() ?? ""
             let scheme = url.scheme?.lowercased() ?? ""
@@ -809,7 +859,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             }
 
             // 2. Allow standard web schemes and our custom app:// scheme
-            if ["http", "https", "about", "app"].contains(scheme) {
+            if ["http", "https", "about", "app", "blob", "data"].contains(scheme) {
                 decisionHandler(.allow)
                 return
             }
@@ -823,6 +873,41 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         }
 
         decisionHandler(.allow)
+    }
+
+    // Download responses the web view can't render or that are marked as attachments.
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if #available(macOS 11.3, *) {
+            let disposition = (navigationResponse.response as? HTTPURLResponse)?
+                .value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
+            if disposition.hasPrefix("attachment") || !navigationResponse.canShowMIMEType {
+                decisionHandler(.download)
+                return
+            }
+        }
+        decisionHandler(.allow)
+    }
+
+    @available(macOS 11.3, *)
+    private func makeDownloadHandler() -> DownloadHandler {
+        if let handler = downloadHandler as? DownloadHandler {
+            handler.window = windowController?.window
+            return handler
+        }
+        let handler = DownloadHandler(window: windowController?.window)
+        downloadHandler = handler
+        return handler
+    }
+
+    @available(macOS 11.3, *)
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = makeDownloadHandler()
+    }
+
+    @available(macOS 11.3, *)
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = makeDownloadHandler()
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
